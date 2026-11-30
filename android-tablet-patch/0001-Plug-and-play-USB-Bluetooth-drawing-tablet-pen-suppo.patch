@@ -1,7 +1,7 @@
 From 37da577782c44b37168b5696e97f0a2e70824bc3 Mon Sep 17 00:00:00 2001
 From: botiwiz <noreply@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 12:22:28 +0000
-Subject: [PATCH] Plug-and-play USB/Bluetooth drawing tablet (pen) support
+Subject: [PATCH 1/2] Plug-and-play USB/Bluetooth drawing tablet (pen) support
 
 - Treat events from stylus-capable devices as pen input even when Android
   reports TOOL_TYPE_UNKNOWN/MOUSE (common for external drawing tablets)

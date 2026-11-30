@@ -6,5 +6,5 @@ that adds plug-and-play USB/Bluetooth drawing tablet pen support.
 Apply to your fork:
 
     git clone https://github.com/<you>/moonlight-android && cd moonlight-android
-    git am /path/to/0001-tablet-input.patch
+    git am /path/to/android-tablet-patch/*.patch
     git push
