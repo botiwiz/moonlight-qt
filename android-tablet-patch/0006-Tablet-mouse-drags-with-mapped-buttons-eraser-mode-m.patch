@@ -1,7 +1,7 @@
 From 923c2e0ec80fb408acdc88e2a64464e266403605 Mon Sep 17 00:00:00 2001
 From: botiwiz <noreply@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 17:56:01 +0000
-Subject: [PATCH 6/6] Tablet: mouse drags with mapped buttons, eraser-mode
+Subject: [PATCH 6/7] Tablet: mouse drags with mapped buttons, eraser-mode
  mapping, raw input view
 
 - In pen output, while a pen button mapped to a mouse button is held,

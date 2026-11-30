@@ -1,7 +1,7 @@
 From 558aff5e34f823cf9c62884f40fb023353b52eb7 Mon Sep 17 00:00:00 2001
 From: botiwiz <noreply@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 17:24:31 +0000
-Subject: [PATCH 4/6] Add graphics tablet mode settings and activity-level
+Subject: [PATCH 4/7] Add graphics tablet mode settings and activity-level
  tablet handling
 
 - New settings: Graphics tablet mode (default on), tablet output
