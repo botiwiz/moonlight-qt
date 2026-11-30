@@ -1,0 +1,536 @@
+From 558aff5e34f823cf9c62884f40fb023353b52eb7 Mon Sep 17 00:00:00 2001
+From: botiwiz <noreply@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:24:31 +0000
+Subject: [PATCH 4/4] Add graphics tablet mode settings and activity-level
+ tablet handling
+
+- New settings: Graphics tablet mode (default on), tablet output
+  (pen or absolute mouse), and an input debug overlay toggle
+- Intercept tablet pen events at the activity level so view routing,
+  pointer capture and touch modes can't drop them
+- Recognize tablets that report as mouse/touchpad by vendor name
+- Suppress pointer capture while a tablet is connected in tablet mode
+- Treat contact as full pressure when the device has no pressure axis
+- Fall back to absolute mouse automatically if the host lacks pen support
+- Move debug overlay into the game layout (previous one never showed)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PCYbCskTnC8BaR7qmePdE2
+---
+ app/src/main/java/com/limelight/Game.java     | 152 ++++++++++++++++--
+ .../limelight/binding/input/TabletHelper.java |  86 ++++++++++
+ .../AndroidNativePointerCaptureProvider.java  |  10 +-
+ .../preferences/PreferenceConfiguration.java  |   9 ++
+ app/src/main/res/layout/activity_game.xml     |  13 ++
+ app/src/main/res/values/arrays.xml            |   8 +
+ app/src/main/res/values/strings.xml           |   6 +
+ app/src/main/res/xml/preferences.xml          |  18 +++
+ 8 files changed, 284 insertions(+), 18 deletions(-)
+ create mode 100644 app/src/main/java/com/limelight/binding/input/TabletHelper.java
+
+diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
+index e26ce859..c6cba9ee 100644
+--- a/app/src/main/java/com/limelight/Game.java
++++ b/app/src/main/java/com/limelight/Game.java
+@@ -4,6 +4,7 @@ package com.limelight;
+ import com.limelight.binding.PlatformBinding;
+ import com.limelight.binding.audio.AndroidAudioRenderer;
+ import com.limelight.binding.input.ControllerHandler;
++import com.limelight.binding.input.TabletHelper;
+ import com.limelight.binding.input.KeyboardTranslator;
+ import com.limelight.binding.input.capture.InputCaptureManager;
+ import com.limelight.binding.input.capture.InputCaptureProvider;
+@@ -217,6 +218,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+         // Read the stream preferences
+         prefConfig = PreferenceConfiguration.readPreferences(this);
++        TabletHelper.tabletModeEnabled = prefConfig.tabletMode;
+         tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
+ 
+         // Enter landscape unless we're on a square screen
+@@ -279,6 +281,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                 @Override
+                 public boolean onCapturedPointer(View view, MotionEvent motionEvent) {
+                     inputDiagEvent("CAPT", motionEvent);
++                    if (shouldHandleAsTablet(motionEvent)) {
++                        return handleTabletEvent(motionEvent);
++                    }
+                     return handleMotionEvent(view, motionEvent);
+                 }
+             });
+@@ -741,7 +746,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     @Override
+     public void onWindowFocusChanged(boolean hasFocus) {
+-        if (hasFocus && BuildConfig.DEBUG && !inputDiagDevicesListed) {
++        if (hasFocus && prefConfig.inputDiagOverlay && !inputDiagDevicesListed) {
+             inputDiagDevicesListed = true;
+             inputDiagListDevices();
+             ((android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE)).registerInputDeviceListener(
+@@ -1693,10 +1698,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     private boolean sendPenEventForPointer(View view, MotionEvent event, byte eventType, byte toolType, int pointerIndex) {
+         byte penButtons = 0;
+-        if ((event.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
++        if ((event.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0) {
+             penButtons |= MoonBridge.LI_PEN_BUTTON_PRIMARY;
+         }
+-        if ((event.getButtonState() & MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) {
++        if ((event.getButtonState() & (MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0) {
+             penButtons |= MoonBridge.LI_PEN_BUTTON_SECONDARY;
+         }
+ 
+@@ -1713,9 +1718,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+             return false;
+         }
+         float[] normalizedContactArea = getStreamViewNormalizedContactArea(event, pointerIndex);
++        float pressureOrDistance = Math.min(Math.max(getPressureOrDistance(event, pointerIndex), 0.0f), 1.0f);
++        if ((eventType == MoonBridge.LI_TOUCH_EVENT_DOWN || eventType == MoonBridge.LI_TOUCH_EVENT_MOVE) &&
++                (dev == null || dev.getMotionRange(MotionEvent.AXIS_PRESSURE, event.getSource()) == null)) {
++            // Device has no pressure sensor (or reports as a mouse): treat contact as full pressure
++            pressureOrDistance = 1.0f;
++        }
+         return conn.sendPenEvent(eventType, toolType, penButtons,
+                 normalizedCoords[0], normalizedCoords[1],
+-                Math.min(Math.max(getPressureOrDistance(event, pointerIndex), 0.0f), 1.0f),
++                pressureOrDistance,
+                 normalizedContactArea[0], normalizedContactArea[1],
+                 getRotationDegrees(event, pointerIndex), tiltDegrees) != MoonBridge.LI_ERR_UNSUPPORTED;
+     }
+@@ -2334,43 +2345,43 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     }
+ 
+     private void inputDiag(String line) {
+-        if (!BuildConfig.DEBUG) {
++        if (!prefConfig.inputDiagOverlay) {
+             return;
+         }
+         LimeLog.info("InputDiag: " + line);
+         if (inputDiagView == null) {
+-            inputDiagView = new TextView(this);
+-            inputDiagView.setTextColor(0xFFFFFF00);
+-            inputDiagView.setBackgroundColor(0xA0000000);
+-            inputDiagView.setTextSize(10);
+-            inputDiagView.setFocusable(false);
+-            inputDiagView.setClickable(false);
+-            ((android.view.ViewGroup) getWindow().getDecorView()).addView(inputDiagView,
+-                    new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
++            inputDiagView = findViewById(R.id.inputDiagOverlay);
++            if (inputDiagView == null) {
++                return;
++            }
++            inputDiagView.setVisibility(View.VISIBLE);
+         }
+         inputDiagLines.addLast(line);
+-        while (inputDiagLines.size() > 14) {
++        while (inputDiagLines.size() > 16) {
+             inputDiagLines.removeFirst();
+         }
+         inputDiagView.setText(android.text.TextUtils.join("\n", inputDiagLines));
+     }
+ 
+     private void inputDiagListDevices() {
+-        if (!BuildConfig.DEBUG) {
++        if (!prefConfig.inputDiagOverlay) {
+             return;
+         }
++        inputDiag("Tablet mode=" + prefConfig.tabletMode + " output=" + (prefConfig.tabletOutputMouse ? "mouse" : "pen") +
++                " tabletConnected=" + TabletHelper.isTabletConnected());
+         for (int id : InputDevice.getDeviceIds()) {
+             InputDevice dev = InputDevice.getDevice(id);
+             if (dev == null || dev.isVirtual()) {
+                 continue;
+             }
+             inputDiag("DEV " + dev.getName() + " src=" + sourceToString(dev.getSources()) +
++                    (TabletHelper.isGraphicsTablet(dev) ? " [TABLET]" : "") +
+                     (Build.VERSION.SDK_INT >= 29 && dev.isExternal() ? " ext" : ""));
+         }
+     }
+ 
+     private void inputDiagEvent(String path, MotionEvent event) {
+-        if (!BuildConfig.DEBUG) {
++        if (prefConfig == null || !prefConfig.inputDiagOverlay) {
+             return;
+         }
+         InputDevice dev = event.getDevice();
+@@ -2385,7 +2396,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                 " act=" + MotionEvent.actionToString(event.getActionMasked()) +
+                 " btn=" + event.getButtonState() +
+                 " p=" + String.format("%.2f", event.getPressure()) +
+-                " pen=" + isPenEvent(event) +
++                " tablet=" + TabletHelper.isTabletPenEvent(event) +
+                 " grab=" + grabbedInput +
+                 " cap=" + (inputCaptureProvider != null && inputCaptureProvider.isCapturingActive()) +
+                 " pc=" + (Build.VERSION.SDK_INT >= 26 && streamView != null && streamView.hasPointerCapture()));
+@@ -2394,15 +2405,122 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     @Override
+     public boolean dispatchTouchEvent(MotionEvent event) {
+         inputDiagEvent("TOUCH", event);
++        if (shouldHandleAsTablet(event)) {
++            return handleTabletEvent(event);
++        }
+         return super.dispatchTouchEvent(event);
+     }
+ 
+     @Override
+     public boolean dispatchGenericMotionEvent(MotionEvent event) {
+         inputDiagEvent("GEN", event);
++        if (shouldHandleAsTablet(event)) {
++            return handleTabletEvent(event);
++        }
+         return super.dispatchGenericMotionEvent(event);
+     }
+ 
++    // ---- Graphics tablet mode ----
++    // Tablet pen events are intercepted at the activity level, before view routing, pointer
++    // capture or touch-mode handling can drop or reinterpret them.
++    private boolean tabletContact, tabletLeftDown, tabletRightDown, tabletMiddleDown;
++    private boolean tabletPenUnsupported;
++    private boolean tabletDiagReportedPen, tabletDiagReportedMouse;
++
++    private boolean shouldHandleAsTablet(MotionEvent event) {
++        return prefConfig != null && prefConfig.tabletMode && grabbedInput && conn != null &&
++                TabletHelper.isTabletPenEvent(event);
++    }
++
++    private boolean handleTabletEvent(MotionEvent event) {
++        int action = event.getActionMasked();
++        switch (action) {
++            case MotionEvent.ACTION_DOWN:
++            case MotionEvent.ACTION_POINTER_DOWN:
++            case MotionEvent.ACTION_MOVE:
++                tabletContact = true;
++                break;
++            case MotionEvent.ACTION_UP:
++            case MotionEvent.ACTION_POINTER_UP:
++            case MotionEvent.ACTION_CANCEL:
++            case MotionEvent.ACTION_HOVER_ENTER:
++            case MotionEvent.ACTION_HOVER_MOVE:
++            case MotionEvent.ACTION_HOVER_EXIT:
++                tabletContact = false;
++                break;
++            default:
++                // Button press/release, scroll, etc: contact state unchanged
++                break;
++        }
++
++        if (!prefConfig.tabletOutputMouse && !tabletPenUnsupported) {
++            if (sendTabletPenEvent(event)) {
++                if (!tabletDiagReportedPen) {
++                    tabletDiagReportedPen = true;
++                    inputDiag("TABLET -> sending pen events");
++                }
++                return true;
++            }
++            tabletPenUnsupported = true;
++            inputDiag("TABLET -> host has no pen support, using absolute mouse");
++        }
++
++        if (!tabletDiagReportedMouse) {
++            tabletDiagReportedMouse = true;
++            inputDiag("TABLET -> sending absolute mouse");
++        }
++
++        float[] coords = getPenNormalizedXY(null, event, 0);
++        if (coords != null) {
++            conn.sendMousePosition((short)(coords[0] * Short.MAX_VALUE), (short)(coords[1] * Short.MAX_VALUE),
++                    Short.MAX_VALUE, Short.MAX_VALUE);
++        }
++
++        int buttons = event.getButtonState();
++        boolean left = tabletContact || (buttons & MotionEvent.BUTTON_PRIMARY) != 0;
++        boolean right = (buttons & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0;
++        boolean middle = (buttons & (MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0;
++        if (left != tabletLeftDown) {
++            tabletLeftDown = left;
++            if (left) conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
++            else conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
++        }
++        if (right != tabletRightDown) {
++            tabletRightDown = right;
++            if (right) conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
++            else conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
++        }
++        if (middle != tabletMiddleDown) {
++            tabletMiddleDown = middle;
++            if (middle) conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_MIDDLE);
++            else conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
++        }
++        return true;
++    }
++
++    // Returns false if the host doesn't support pen events
++    private boolean sendTabletPenEvent(MotionEvent event) {
++        if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
++            return conn.sendPenEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, MoonBridge.LI_TOOL_TYPE_UNKNOWN, (byte)0,
++                    0, 0, 0, 0, 0,
++                    MoonBridge.LI_ROT_UNKNOWN, MoonBridge.LI_TILT_UNKNOWN) != MoonBridge.LI_ERR_UNSUPPORTED;
++        }
++
++        byte eventType = getLiTouchTypeFromEvent(event);
++        if (eventType < 0) {
++            // Not a pen action we translate (e.g. scroll); swallow it
++            return true;
++        }
++
++        // Tablets have a single pen pointer. Force pen/eraser tool type, since some tablets
++        // report TOOL_TYPE_MOUSE or TOOL_TYPE_UNKNOWN.
++        int pointerIndex = (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN || event.getActionMasked() == MotionEvent.ACTION_POINTER_UP) ?
++                event.getActionIndex() : 0;
++        byte toolType = event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER ?
++                MoonBridge.LI_TOOL_TYPE_ERASER : MoonBridge.LI_TOOL_TYPE_PEN;
++        return sendPenEventForPointer(null, event, eventType, toolType, pointerIndex);
++    }
++
+     @Override
+     public boolean dispatchTrackballEvent(MotionEvent event) {
+         inputDiagEvent("TRACKBALL", event);
+diff --git a/app/src/main/java/com/limelight/binding/input/TabletHelper.java b/app/src/main/java/com/limelight/binding/input/TabletHelper.java
+new file mode 100644
+index 00000000..f7e5baa1
+--- /dev/null
++++ b/app/src/main/java/com/limelight/binding/input/TabletHelper.java
+@@ -0,0 +1,86 @@
++package com.limelight.binding.input;
++
++import android.view.InputDevice;
++import android.view.MotionEvent;
++
++import java.util.Locale;
++
++// Detection of external graphics/drawing tablets (USB or Bluetooth pen tablets)
++public class TabletHelper {
++    // Set by Game from preferences. When true, pointer capture is suppressed
++    // while a graphics tablet is connected so the pen keeps absolute positioning.
++    public static volatile boolean tabletModeEnabled = true;
++
++    private static final String[] TABLET_NAME_HINTS = {
++            "xp-pen", "xppen", "xp pen", "huion", "wacom", "gaomon", "ugee", "veikk",
++            "parblo", "artisul", "turcom", "monoprice", "deco", "star g", "tablet", "stylus", " pen"
++    };
++
++    private static boolean nameLooksLikeTablet(InputDevice dev) {
++        String name = dev.getName();
++        if (name == null) {
++            return false;
++        }
++        name = " " + name.toLowerCase(Locale.ROOT);
++        for (String hint : TABLET_NAME_HINTS) {
++            if (name.contains(hint)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // True for an external pen tablet (not the phone's own touchscreen)
++    public static boolean isGraphicsTablet(InputDevice dev) {
++        if (dev == null || dev.isVirtual()) {
++            return false;
++        }
++
++        // The phone's own touchscreen may support a stylus too; that's not an external tablet
++        if (dev.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !dev.supportsSource(InputDevice.SOURCE_STYLUS)) {
++            return false;
++        }
++
++        if (dev.supportsSource(InputDevice.SOURCE_STYLUS) && !dev.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)) {
++            return true;
++        }
++
++        // Some tablets show up as a plain absolute mouse or touchpad. Recognize them by name,
++        // but only if they're pointer devices that report absolute coordinates.
++        if ((dev.getSources() & (InputDevice.SOURCE_CLASS_POINTER | InputDevice.SOURCE_CLASS_POSITION)) != 0 &&
++                dev.getMotionRange(MotionEvent.AXIS_X) != null && nameLooksLikeTablet(dev)) {
++            return true;
++        }
++
++        return dev.supportsSource(InputDevice.SOURCE_STYLUS) && nameLooksLikeTablet(dev);
++    }
++
++    public static boolean isTabletConnected() {
++        for (int id : InputDevice.getDeviceIds()) {
++            if (isGraphicsTablet(InputDevice.getDevice(id))) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // True if this event comes from a pen (built-in stylus or external tablet)
++    public static boolean isTabletPenEvent(MotionEvent event) {
++        if (event.getPointerCount() < 1) {
++            return false;
++        }
++        int tool = event.getToolType(0);
++        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
++            return true;
++        }
++        if (tool == MotionEvent.TOOL_TYPE_FINGER) {
++            return false;
++        }
++        // Relative mouse motion (pointer capture) is never a tablet
++        if (event.getSource() == InputDevice.SOURCE_MOUSE_RELATIVE) {
++            return false;
++        }
++        return (event.getSource() & InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS ||
++                isGraphicsTablet(event.getDevice());
++    }
++}
+diff --git a/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java b/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
+index 2abd52d2..d68bf70c 100644
+--- a/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
++++ b/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
+@@ -9,6 +9,8 @@ import android.view.InputDevice;
+ import android.view.MotionEvent;
+ import android.view.View;
+ 
++import com.limelight.binding.input.TabletHelper;
++
+ 
+ // We extend AndroidPointerIconCaptureProvider because we want to also get the
+ // pointer icon hiding behavior over our stream view just in case pointer capture
+@@ -33,6 +35,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+     // incorrect mouse input when using the SPen.
+     // https://github.com/moonlight-stream/moonlight-android/issues/1030
+     private boolean hasCaptureCompatibleInputDevice() {
++        // Pointer capture turns a graphics tablet's absolute pen into relative motion,
++        // so in graphics tablet mode don't capture while a tablet is connected.
++        if (TabletHelper.tabletModeEnabled && TabletHelper.isTabletConnected()) {
++            return false;
++        }
++
+         for (int id : InputDevice.getDeviceIds()) {
+             InputDevice device = InputDevice.getDevice(id);
+             if (device == null) {
+@@ -54,7 +62,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+             // Skip drawing tablets (USB/Bluetooth pen tablets). Capturing them turns their
+             // absolute pen input into relative touchpad input, which breaks plug-and-play
+             // pen support. Their pen events are handled as absolute pen input instead.
+-            if (device.supportsSource(InputDevice.SOURCE_STYLUS) && !device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)) {
++            if (TabletHelper.isGraphicsTablet(device)) {
+                 continue;
+             }
+ 
+diff --git a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+index 8ed01e36..1a0004c5 100644
+--- a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
++++ b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+@@ -62,6 +62,9 @@ public class PreferenceConfiguration {
+     private static final String LATENCY_TOAST_PREF_STRING = "checkbox_enable_post_stream_toast";
+     private static final String FRAME_PACING_PREF_STRING = "frame_pacing";
+     private static final String ABSOLUTE_MOUSE_MODE_PREF_STRING = "checkbox_absolute_mouse_mode";
++    private static final String TABLET_MODE_PREF_STRING = "checkbox_tablet_mode";
++    private static final String TABLET_OUTPUT_PREF_STRING = "list_tablet_output";
++    private static final String INPUT_DIAG_PREF_STRING = "checkbox_input_diag";
+     private static final String ENABLE_AUDIO_FX_PREF_STRING = "checkbox_enable_audiofx";
+     private static final String REDUCE_REFRESH_RATE_PREF_STRING = "checkbox_reduce_refresh_rate";
+     private static final String FULL_RANGE_PREF_STRING = "checkbox_full_range";
+@@ -149,6 +152,9 @@ public class PreferenceConfiguration {
+     public MoonBridge.AudioConfiguration audioConfiguration;
+     public int framePacing;
+     public boolean absoluteMouseMode;
++    public boolean tabletMode;
++    public boolean tabletOutputMouse;
++    public boolean inputDiagOverlay;
+     public boolean enableAudioFx;
+     public boolean reduceRefreshRate;
+     public boolean fullRange;
+@@ -595,6 +601,9 @@ public class PreferenceConfiguration {
+         config.touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
+         config.enableLatencyToast = prefs.getBoolean(LATENCY_TOAST_PREF_STRING, DEFAULT_LATENCY_TOAST);
+         config.absoluteMouseMode = prefs.getBoolean(ABSOLUTE_MOUSE_MODE_PREF_STRING, DEFAULT_ABSOLUTE_MOUSE_MODE);
++        config.tabletMode = prefs.getBoolean(TABLET_MODE_PREF_STRING, true);
++        config.tabletOutputMouse = "mouse".equals(prefs.getString(TABLET_OUTPUT_PREF_STRING, "pen"));
++        config.inputDiagOverlay = prefs.getBoolean(INPUT_DIAG_PREF_STRING, false);
+         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
+         config.reduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
+         config.fullRange = prefs.getBoolean(FULL_RANGE_PREF_STRING, DEFAULT_FULL_RANGE);
+diff --git a/app/src/main/res/layout/activity_game.xml b/app/src/main/res/layout/activity_game.xml
+index 85a960d9..b32b2fe3 100644
+--- a/app/src/main/res/layout/activity_game.xml
++++ b/app/src/main/res/layout/activity_game.xml
+@@ -50,4 +50,17 @@
+         android:preferKeepClear="true"
+         android:visibility="gone" />
+ 
++    <TextView
++        android:id="@+id/inputDiagOverlay"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginLeft="10dp"
++        android:layout_marginStart="10dp"
++        android:layout_marginBottom="10dp"
++        android:layout_gravity="bottom|left"
++        android:textSize="10sp"
++        android:textColor="#FFFFFF00"
++        android:background="#A0000000"
++        android:visibility="gone" />
++
+ </merge>
+diff --git a/app/src/main/res/values/arrays.xml b/app/src/main/res/values/arrays.xml
+index 00a68f42..592745c3 100644
+--- a/app/src/main/res/values/arrays.xml
++++ b/app/src/main/res/values/arrays.xml
+@@ -137,4 +137,12 @@
+         <item>right</item>
+         <item>left</item>
+     </string-array>
++    <string-array name="tablet_output_names">
++        <item>Pen (pressure, Sunshine only)</item>
++        <item>Absolute mouse (any host)</item>
++    </string-array>
++    <string-array name="tablet_output_values" translatable="false">
++        <item>pen</item>
++        <item>mouse</item>
++    </string-array>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index b20e8bee..fcf9fb77 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -199,6 +199,12 @@
+     <string name="summary_checkbox_touchscreen_trackpad">If enabled, the touchscreen acts like a trackpad. If disabled, the touchscreen directly controls the mouse cursor.</string>
+     <string name="title_checkbox_absolute_mouse_mode">Remote desktop mouse mode</string>
+     <string name="summary_checkbox_absolute_mouse_mode">This can make mouse acceleration behave more naturally for remote desktop usage, but it is incompatible with many games.</string>
++    <string name="title_checkbox_tablet_mode">Graphics tablet mode</string>
++    <string name="summary_checkbox_tablet_mode">Plug-and-play support for USB/Bluetooth drawing tablets (XP-Pen, Huion, Wacom, etc). Disables mouse capture while a tablet is connected.</string>
++    <string name="title_tablet_output">Graphics tablet output</string>
++    <string name="summary_tablet_output">Pen sends pressure and tilt (requires Sunshine). Mouse works with any host.</string>
++    <string name="title_checkbox_input_diag">Show input debug overlay</string>
++    <string name="summary_checkbox_input_diag">Shows which input devices and events Moonlight receives. Useful for troubleshooting tablets.</string>
+     <string name="title_checkbox_mouse_nav_buttons">Enable back and forward mouse buttons</string>
+     <string name="summary_checkbox_mouse_nav_buttons">Enabling this option may break right clicking on some buggy devices</string>
+ 
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 5b09082b..8b86d136 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -144,6 +144,24 @@
+             android:title="@string/title_checkbox_absolute_mouse_mode"
+             android:summary="@string/summary_checkbox_absolute_mouse_mode"
+             android:defaultValue="false" />
++        <CheckBoxPreference
++            android:key="checkbox_tablet_mode"
++            android:title="@string/title_checkbox_tablet_mode"
++            android:summary="@string/summary_checkbox_tablet_mode"
++            android:defaultValue="true" />
++        <ListPreference
++            android:key="list_tablet_output"
++            android:title="@string/title_tablet_output"
++            android:summary="@string/summary_tablet_output"
++            android:entries="@array/tablet_output_names"
++            android:entryValues="@array/tablet_output_values"
++            android:dependency="checkbox_tablet_mode"
++            android:defaultValue="pen" />
++        <CheckBoxPreference
++            android:key="checkbox_input_diag"
++            android:title="@string/title_checkbox_input_diag"
++            android:summary="@string/summary_checkbox_input_diag"
++            android:defaultValue="false" />
+     </PreferenceCategory>
+     <PreferenceCategory android:title="@string/category_on_screen_controls_settings"
+         android:key="category_onscreen_controls">
+-- 
+2.43.0
+
