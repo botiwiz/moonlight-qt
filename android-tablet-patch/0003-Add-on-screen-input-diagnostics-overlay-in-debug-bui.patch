@@ -1,7 +1,7 @@
 From 1b6a4091ba1ef0c3ab14d7bbc8eedc3fbca98fb8 Mon Sep 17 00:00:00 2001
 From: botiwiz <noreply@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 16:07:33 +0000
-Subject: [PATCH 3/4] Add on-screen input diagnostics overlay in debug builds
+Subject: [PATCH 3/5] Add on-screen input diagnostics overlay in debug builds
 
 Shows each input device's name and sources, plus the first event of each
 kind (path, source, tool type, action, pressure, capture state) to help

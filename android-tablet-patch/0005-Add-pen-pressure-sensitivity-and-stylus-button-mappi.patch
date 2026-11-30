@@ -1,0 +1,702 @@
+From 3e476b71b154ca2102a578d536b4cfd8bbc6df94 Mon Sep 17 00:00:00 2001
+From: botiwiz <noreply@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:45:14 +0000
+Subject: [PATCH 5/5] Add pen pressure sensitivity and stylus button mapping
+ settings
+
+- Pen pressure sensitivity (25-400%) applied as a pressure curve
+- Stylus button mapping screen: press a pen button (or a tablet key)
+  and pick what it acts as: default pen button, left/right/middle
+  click, back/forward, or disabled
+- Mapped buttons work in both pen and absolute mouse output modes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PCYbCskTnC8BaR7qmePdE2
+---
+ app/src/main/java/com/limelight/Game.java     | 136 ++++++++---
+ .../binding/input/TabletButtonMap.java        | 163 ++++++++++++++
+ .../preferences/PreferenceConfiguration.java  |   7 +
+ .../TabletButtonMappingPreference.java        | 212 ++++++++++++++++++
+ app/src/main/res/values/strings.xml           |   4 +
+ app/src/main/res/xml/preferences.xml          |  16 ++
+ 6 files changed, 513 insertions(+), 25 deletions(-)
+ create mode 100644 app/src/main/java/com/limelight/binding/input/TabletButtonMap.java
+ create mode 100644 app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java
+
+diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
+index c6cba9ee..992191e9 100644
+--- a/app/src/main/java/com/limelight/Game.java
++++ b/app/src/main/java/com/limelight/Game.java
+@@ -4,6 +4,7 @@ package com.limelight;
+ import com.limelight.binding.PlatformBinding;
+ import com.limelight.binding.audio.AndroidAudioRenderer;
+ import com.limelight.binding.input.ControllerHandler;
++import com.limelight.binding.input.TabletButtonMap;
+ import com.limelight.binding.input.TabletHelper;
+ import com.limelight.binding.input.KeyboardTranslator;
+ import com.limelight.binding.input.capture.InputCaptureManager;
+@@ -1697,11 +1698,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     }
+ 
+     private boolean sendPenEventForPointer(View view, MotionEvent event, byte eventType, byte toolType, int pointerIndex) {
++        return sendPenEventForPointer(view, event, eventType, toolType, pointerIndex, event.getButtonState());
++    }
++
++    private boolean sendPenEventForPointer(View view, MotionEvent event, byte eventType, byte toolType, int pointerIndex, int buttonState) {
+         byte penButtons = 0;
+-        if ((event.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0) {
++        if ((buttonState & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0) {
+             penButtons |= MoonBridge.LI_PEN_BUTTON_PRIMARY;
+         }
+-        if ((event.getButtonState() & (MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0) {
++        if ((buttonState & (MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0) {
+             penButtons |= MoonBridge.LI_PEN_BUTTON_SECONDARY;
+         }
+ 
+@@ -1724,6 +1729,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+             // Device has no pressure sensor (or reports as a mouse): treat contact as full pressure
+             pressureOrDistance = 1.0f;
+         }
++        else if ((eventType == MoonBridge.LI_TOUCH_EVENT_DOWN || eventType == MoonBridge.LI_TOUCH_EVENT_MOVE) &&
++                prefConfig.penPressureSensitivity != 100 && prefConfig.penPressureSensitivity > 0) {
++            // Pressure curve: >100% boosts light pressure, <100% reduces it
++            pressureOrDistance = (float)Math.pow(pressureOrDistance, 100.0 / prefConfig.penPressureSensitivity);
++        }
+         return conn.sendPenEvent(eventType, toolType, penButtons,
+                 normalizedCoords[0], normalizedCoords[1],
+                 pressureOrDistance,
+@@ -2423,7 +2433,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     // ---- Graphics tablet mode ----
+     // Tablet pen events are intercepted at the activity level, before view routing, pointer
+     // capture or touch-mode handling can drop or reinterpret them.
+-    private boolean tabletContact, tabletLeftDown, tabletRightDown, tabletMiddleDown;
++    private boolean tabletContact;
++    private int tabletMouseMask; // MouseButtonPacket buttons currently held down by the tablet
+     private boolean tabletPenUnsupported;
+     private boolean tabletDiagReportedPen, tabletDiagReportedMouse;
+ 
+@@ -2453,12 +2464,34 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                 break;
+         }
+ 
++        int buttons = event.getButtonState();
++
++        // Apply the user's stylus button mapping
++        TabletButtonMap map = prefConfig.tabletButtonMap;
++        int mappedBits = 0;
++        int mappedMouseMask = 0;
++        for (int bit : TabletButtonMap.MAPPABLE_BUTTON_BITS) {
++            String target = map.get(TabletButtonMap.buttonId(bit));
++            if (target != null) {
++                mappedBits |= bit;
++                if ((buttons & bit) != 0) {
++                    mappedMouseMask |= TabletButtonMap.targetToMouseMask(target);
++                }
++            }
++        }
++        mappedMouseMask |= tabletKeyMouseMask;
++
+         if (!prefConfig.tabletOutputMouse && !tabletPenUnsupported) {
+-            if (sendTabletPenEvent(event)) {
++            if (sendTabletPenEvent(event, buttons & ~mappedBits)) {
+                 if (!tabletDiagReportedPen) {
+                     tabletDiagReportedPen = true;
+                     inputDiag("TABLET -> sending pen events");
+                 }
++                if (mappedMouseMask != tabletMouseMask) {
++                    // Make sure mapped clicks land where the pen is
++                    sendTabletMousePosition(event);
++                    updateTabletMouseButtons(mappedMouseMask);
++                }
+                 return true;
+             }
+             tabletPenUnsupported = true;
+@@ -2470,36 +2503,89 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+             inputDiag("TABLET -> sending absolute mouse");
+         }
+ 
++        sendTabletMousePosition(event);
++
++        // Default mouse buttons for anything that isn't remapped
++        int unmapped = buttons & ~mappedBits;
++        int mouseMask = mappedMouseMask;
++        if (tabletContact || (unmapped & MotionEvent.BUTTON_PRIMARY) != 0) {
++            mouseMask |= 1 << MouseButtonPacket.BUTTON_LEFT;
++        }
++        if ((unmapped & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0) {
++            mouseMask |= 1 << MouseButtonPacket.BUTTON_RIGHT;
++        }
++        if ((unmapped & (MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0) {
++            mouseMask |= 1 << MouseButtonPacket.BUTTON_MIDDLE;
++        }
++        if ((unmapped & MotionEvent.BUTTON_BACK) != 0) {
++            mouseMask |= 1 << MouseButtonPacket.BUTTON_X1;
++        }
++        if ((unmapped & MotionEvent.BUTTON_FORWARD) != 0) {
++            mouseMask |= 1 << MouseButtonPacket.BUTTON_X2;
++        }
++        updateTabletMouseButtons(mouseMask);
++        return true;
++    }
++
++    private void sendTabletMousePosition(MotionEvent event) {
+         float[] coords = getPenNormalizedXY(null, event, 0);
+         if (coords != null) {
+             conn.sendMousePosition((short)(coords[0] * Short.MAX_VALUE), (short)(coords[1] * Short.MAX_VALUE),
+                     Short.MAX_VALUE, Short.MAX_VALUE);
+         }
++    }
+ 
+-        int buttons = event.getButtonState();
+-        boolean left = tabletContact || (buttons & MotionEvent.BUTTON_PRIMARY) != 0;
+-        boolean right = (buttons & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0;
+-        boolean middle = (buttons & (MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0;
+-        if (left != tabletLeftDown) {
+-            tabletLeftDown = left;
+-            if (left) conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
+-            else conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
+-        }
+-        if (right != tabletRightDown) {
+-            tabletRightDown = right;
+-            if (right) conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+-            else conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+-        }
+-        if (middle != tabletMiddleDown) {
+-            tabletMiddleDown = middle;
+-            if (middle) conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_MIDDLE);
+-            else conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
++    // Sends mouse button down/up for changes between the current and desired button masks
++    private void updateTabletMouseButtons(int desiredMask) {
++        byte[] allButtons = {MouseButtonPacket.BUTTON_LEFT, MouseButtonPacket.BUTTON_MIDDLE,
++                MouseButtonPacket.BUTTON_RIGHT, MouseButtonPacket.BUTTON_X1, MouseButtonPacket.BUTTON_X2};
++        for (byte button : allButtons) {
++            int bit = 1 << button;
++            if ((desiredMask & bit) != (tabletMouseMask & bit)) {
++                if ((desiredMask & bit) != 0) {
++                    conn.sendMouseButtonDown(button);
++                }
++                else {
++                    conn.sendMouseButtonUp(button);
++                }
++            }
+         }
+-        return true;
++        tabletMouseMask = desiredMask;
++    }
++
++    // Tablet buttons that arrive as key events (some tablets send pen buttons as keys)
++    private final java.util.HashMap<Integer, Integer> tabletKeysDown = new java.util.HashMap<>();
++    private int tabletKeyMouseMask;
++
++    @Override
++    public boolean dispatchKeyEvent(KeyEvent event) {
++        if (prefConfig != null && prefConfig.tabletMode && grabbedInput && conn != null &&
++                event.getDevice() != null && !event.getDevice().isVirtual()) {
++            String target = prefConfig.tabletButtonMap.get(TabletButtonMap.keyId(event.getKeyCode()));
++            if (target != null) {
++                if (event.getAction() == KeyEvent.ACTION_DOWN) {
++                    tabletKeysDown.put(event.getKeyCode(), TabletButtonMap.targetToMouseMask(target));
++                }
++                else if (event.getAction() == KeyEvent.ACTION_UP) {
++                    tabletKeysDown.remove(event.getKeyCode());
++                }
++                int mask = 0;
++                for (int m : tabletKeysDown.values()) {
++                    mask |= m;
++                }
++                int previousKeyMask = tabletKeyMouseMask;
++                tabletKeyMouseMask = mask;
++                updateTabletMouseButtons((tabletMouseMask & ~previousKeyMask) | mask);
++                inputDiag("TABLET key " + KeyEvent.keyCodeToString(event.getKeyCode()) + " -> " +
++                        TabletButtonMap.targetName(target));
++                return true;
++            }
++        }
++        return super.dispatchKeyEvent(event);
+     }
+ 
+     // Returns false if the host doesn't support pen events
+-    private boolean sendTabletPenEvent(MotionEvent event) {
++    private boolean sendTabletPenEvent(MotionEvent event, int buttonState) {
+         if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+             return conn.sendPenEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, MoonBridge.LI_TOOL_TYPE_UNKNOWN, (byte)0,
+                     0, 0, 0, 0, 0,
+@@ -2518,7 +2604,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                 event.getActionIndex() : 0;
+         byte toolType = event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER ?
+                 MoonBridge.LI_TOOL_TYPE_ERASER : MoonBridge.LI_TOOL_TYPE_PEN;
+-        return sendPenEventForPointer(null, event, eventType, toolType, pointerIndex);
++        return sendPenEventForPointer(null, event, eventType, toolType, pointerIndex, buttonState);
+     }
+ 
+     @Override
+diff --git a/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java b/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java
+new file mode 100644
+index 00000000..8caff0aa
+--- /dev/null
++++ b/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java
+@@ -0,0 +1,163 @@
++package com.limelight.binding.input;
++
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++
++import com.limelight.nvstream.input.MouseButtonPacket;
++
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++// User-defined mapping of graphics tablet / stylus buttons to mouse buttons.
++// Buttons are identified as "b<MotionEvent button bit>" or "k<KeyEvent keycode>".
++// Serialized as "b32=right,k122=middle".
++public class TabletButtonMap {
++    public static final String TARGET_PEN = "pen"; // default: pass through as pen button
++    public static final String[] TARGET_VALUES = {TARGET_PEN, "left", "right", "middle", "x1", "x2", "none"};
++    public static final String[] TARGET_NAMES = {
++            "Default (pen button)", "Left click", "Right click", "Middle click",
++            "Back (mouse 4)", "Forward (mouse 5)", "Disabled"
++    };
++
++    // Motion event button bits that can be remapped (primary is pen contact, so it's excluded)
++    public static final int[] MAPPABLE_BUTTON_BITS = {
++            MotionEvent.BUTTON_STYLUS_PRIMARY, MotionEvent.BUTTON_STYLUS_SECONDARY,
++            MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY,
++            MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD
++    };
++
++    private final LinkedHashMap<String, String> map = new LinkedHashMap<>();
++
++    public static TabletButtonMap fromString(String s) {
++        TabletButtonMap m = new TabletButtonMap();
++        if (s == null) {
++            return m;
++        }
++        for (String entry : s.split(",")) {
++            String[] kv = entry.split("=");
++            if (kv.length == 2 && !kv[0].isEmpty()) {
++                m.map.put(kv[0], kv[1]);
++            }
++        }
++        return m;
++    }
++
++    public String serialize() {
++        StringBuilder sb = new StringBuilder();
++        for (Map.Entry<String, String> e : map.entrySet()) {
++            if (sb.length() > 0) {
++                sb.append(',');
++            }
++            sb.append(e.getKey()).append('=').append(e.getValue());
++        }
++        return sb.toString();
++    }
++
++    public static String buttonId(int buttonBit) {
++        return "b" + buttonBit;
++    }
++
++    public static String keyId(int keyCode) {
++        return "k" + keyCode;
++    }
++
++    // Returns the target for this button, or null if it uses the default behavior
++    public String get(String id) {
++        return map.get(id);
++    }
++
++    public void put(String id, String target) {
++        if (target == null || TARGET_PEN.equals(target)) {
++            map.remove(id);
++        }
++        else {
++            map.put(id, target);
++        }
++    }
++
++    public void clear() {
++        map.clear();
++    }
++
++    public boolean isEmpty() {
++        return map.isEmpty();
++    }
++
++    public Map<String, String> entries() {
++        return map;
++    }
++
++    // Bitmask of MouseButtonPacket buttons (1 << BUTTON_x), 0 for pen/none
++    public static int targetToMouseMask(String target) {
++        if (target == null) {
++            return 0;
++        }
++        switch (target) {
++            case "left": return 1 << MouseButtonPacket.BUTTON_LEFT;
++            case "right": return 1 << MouseButtonPacket.BUTTON_RIGHT;
++            case "middle": return 1 << MouseButtonPacket.BUTTON_MIDDLE;
++            case "x1": return 1 << MouseButtonPacket.BUTTON_X1;
++            case "x2": return 1 << MouseButtonPacket.BUTTON_X2;
++            default: return 0;
++        }
++    }
++
++    public static String targetName(String target) {
++        for (int i = 0; i < TARGET_VALUES.length; i++) {
++            if (TARGET_VALUES[i].equals(target)) {
++                return TARGET_NAMES[i];
++            }
++        }
++        return TARGET_NAMES[0];
++    }
++
++    public static int targetIndex(String target) {
++        if (target == null) {
++            return 0;
++        }
++        for (int i = 0; i < TARGET_VALUES.length; i++) {
++            if (TARGET_VALUES[i].equals(target)) {
++                return i;
++            }
++        }
++        return 0;
++    }
++
++    public static String describeButton(String id) {
++        if (id.startsWith("k")) {
++            try {
++                return "Key " + KeyEvent.keyCodeToString(Integer.parseInt(id.substring(1)))
++                        .replace("KEYCODE_", "");
++            } catch (NumberFormatException e) {
++                return id;
++            }
++        }
++        try {
++            switch (Integer.parseInt(id.substring(1))) {
++                case MotionEvent.BUTTON_STYLUS_PRIMARY: return "Pen button 1";
++                case MotionEvent.BUTTON_STYLUS_SECONDARY: return "Pen button 2";
++                case MotionEvent.BUTTON_SECONDARY: return "Pen button (reported as right button)";
++                case MotionEvent.BUTTON_TERTIARY: return "Pen button (reported as middle button)";
++                case MotionEvent.BUTTON_BACK: return "Back button";
++                case MotionEvent.BUTTON_FORWARD: return "Forward button";
++                default: return id;
++            }
++        } catch (NumberFormatException e) {
++            return id;
++        }
++    }
++
++    public String describeAll() {
++        if (map.isEmpty()) {
++            return "No custom mappings (all buttons use defaults)";
++        }
++        StringBuilder sb = new StringBuilder();
++        for (Map.Entry<String, String> e : map.entrySet()) {
++            if (sb.length() > 0) {
++                sb.append('\n');
++            }
++            sb.append(describeButton(e.getKey())).append(" → ").append(targetName(e.getValue()));
++        }
++        return sb.toString();
++    }
++}
+diff --git a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+index 1a0004c5..9a053796 100644
+--- a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
++++ b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+@@ -1,5 +1,6 @@
+ package com.limelight.preferences;
+ 
++import com.limelight.binding.input.TabletButtonMap;
+ import android.content.Context;
+ import android.content.SharedPreferences;
+ import android.content.pm.PackageManager;
+@@ -65,6 +66,8 @@ public class PreferenceConfiguration {
+     private static final String TABLET_MODE_PREF_STRING = "checkbox_tablet_mode";
+     private static final String TABLET_OUTPUT_PREF_STRING = "list_tablet_output";
+     private static final String INPUT_DIAG_PREF_STRING = "checkbox_input_diag";
++    private static final String PEN_PRESSURE_SENSITIVITY_PREF_STRING = "seekbar_pen_pressure_sensitivity";
++    private static final String TABLET_BUTTON_MAP_PREF_STRING = "tablet_button_map";
+     private static final String ENABLE_AUDIO_FX_PREF_STRING = "checkbox_enable_audiofx";
+     private static final String REDUCE_REFRESH_RATE_PREF_STRING = "checkbox_reduce_refresh_rate";
+     private static final String FULL_RANGE_PREF_STRING = "checkbox_full_range";
+@@ -155,6 +158,8 @@ public class PreferenceConfiguration {
+     public boolean tabletMode;
+     public boolean tabletOutputMouse;
+     public boolean inputDiagOverlay;
++    public int penPressureSensitivity;
++    public TabletButtonMap tabletButtonMap;
+     public boolean enableAudioFx;
+     public boolean reduceRefreshRate;
+     public boolean fullRange;
+@@ -604,6 +609,8 @@ public class PreferenceConfiguration {
+         config.tabletMode = prefs.getBoolean(TABLET_MODE_PREF_STRING, true);
+         config.tabletOutputMouse = "mouse".equals(prefs.getString(TABLET_OUTPUT_PREF_STRING, "pen"));
+         config.inputDiagOverlay = prefs.getBoolean(INPUT_DIAG_PREF_STRING, false);
++        config.penPressureSensitivity = prefs.getInt(PEN_PRESSURE_SENSITIVITY_PREF_STRING, 100);
++        config.tabletButtonMap = TabletButtonMap.fromString(prefs.getString(TABLET_BUTTON_MAP_PREF_STRING, ""));
+         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
+         config.reduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
+         config.fullRange = prefs.getBoolean(FULL_RANGE_PREF_STRING, DEFAULT_FULL_RANGE);
+diff --git a/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java b/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java
+new file mode 100644
+index 00000000..c7a4c401
+--- /dev/null
++++ b/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java
+@@ -0,0 +1,212 @@
++package com.limelight.preferences;
++
++import android.app.AlertDialog;
++import android.app.Dialog;
++import android.content.Context;
++import android.os.Build;
++import android.preference.Preference;
++import android.util.AttributeSet;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.InputDevice;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++import android.view.ViewGroup;
++import android.widget.Button;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++
++import com.limelight.binding.input.TabletButtonMap;
++
++// Settings entry that lets the user press a pen/tablet button and choose
++// which mouse button it should act as.
++public class TabletButtonMappingPreference extends Preference {
++    public TabletButtonMappingPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
++        super(context, attrs, defStyleAttr, defStyleRes);
++    }
++
++    public TabletButtonMappingPreference(Context context, AttributeSet attrs, int defStyleAttr) {
++        super(context, attrs, defStyleAttr);
++    }
++
++    public TabletButtonMappingPreference(Context context, AttributeSet attrs) {
++        super(context, attrs);
++    }
++
++    public TabletButtonMappingPreference(Context context) {
++        super(context);
++    }
++
++    private TabletButtonMap loadMap() {
++        return TabletButtonMap.fromString(getPersistedString(""));
++    }
++
++    private void saveMap(TabletButtonMap map) {
++        persistString(map.serialize());
++        notifyChanged();
++    }
++
++    @Override
++    public CharSequence getSummary() {
++        return loadMap().describeAll();
++    }
++
++    @Override
++    protected void onClick() {
++        new CaptureDialog(getContext()).show();
++    }
++
++    private class CaptureDialog extends Dialog {
++        private int lastButtonState;
++        private boolean choosing;
++        private TextView statusView;
++        private TextView mappingsView;
++
++        CaptureDialog(Context context) {
++            super(context, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
++
++            int pad = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 24,
++                    context.getResources().getDisplayMetrics());
++
++            LinearLayout root = new LinearLayout(context);
++            root.setOrientation(LinearLayout.VERTICAL);
++            root.setPadding(pad, pad, pad, pad);
++
++            TextView title = new TextView(context);
++            title.setText("Stylus button mapping");
++            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
++            root.addView(title);
++
++            TextView instructions = new TextView(context);
++            instructions.setText("Hover the pen over this screen (don't touch the tablet) and press the pen " +
++                    "button you want to change. Then choose which mouse button it should act as.\n\n" +
++                    "In Pen output mode, buttons left on Default stay pen buttons (Windows treats the " +
++                    "barrel button as right click). In Absolute mouse mode, defaults are right/middle click.");
++            instructions.setPadding(0, pad / 2, 0, pad / 2);
++            root.addView(instructions);
++
++            statusView = new TextView(context);
++            statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
++            statusView.setText("Waiting for a pen button press…");
++            statusView.setPadding(0, pad / 2, 0, pad / 2);
++            root.addView(statusView);
++
++            TextView mappingsTitle = new TextView(context);
++            mappingsTitle.setText("Current mappings:");
++            mappingsTitle.setPadding(0, pad / 2, 0, 0);
++            root.addView(mappingsTitle);
++
++            mappingsView = new TextView(context);
++            mappingsView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
++            root.addView(mappingsView);
++
++            LinearLayout buttons = new LinearLayout(context);
++            buttons.setOrientation(LinearLayout.HORIZONTAL);
++            buttons.setGravity(Gravity.END);
++            buttons.setPadding(0, pad, 0, 0);
++
++            Button reset = new Button(context);
++            reset.setText("Reset all");
++            reset.setOnClickListener(v -> {
++                TabletButtonMap map = loadMap();
++                map.clear();
++                saveMap(map);
++                refresh();
++                statusView.setText("All buttons reset to defaults");
++            });
++            buttons.addView(reset);
++
++            Button done = new Button(context);
++            done.setText("Done");
++            done.setOnClickListener(v -> dismiss());
++            buttons.addView(done);
++
++            root.addView(buttons);
++
++            ScrollView scroll = new ScrollView(context);
++            scroll.addView(root);
++            setContentView(scroll, new ViewGroup.LayoutParams(
++                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++
++            refresh();
++        }
++
++        private void refresh() {
++            mappingsView.setText(loadMap().describeAll());
++        }
++
++        private void chooseTarget(final String buttonId) {
++            if (choosing) {
++                return;
++            }
++            choosing = true;
++            final String name = TabletButtonMap.describeButton(buttonId);
++            statusView.setText("Detected: " + name);
++            AlertDialog dialog = new AlertDialog.Builder(getContext())
++                    .setTitle(name + " acts as")
++                    .setSingleChoiceItems(TabletButtonMap.TARGET_NAMES,
++                            TabletButtonMap.targetIndex(loadMap().get(buttonId)),
++                            (d, which) -> {
++                                TabletButtonMap map = loadMap();
++                                map.put(buttonId, TabletButtonMap.TARGET_VALUES[which]);
++                                saveMap(map);
++                                refresh();
++                                statusView.setText(name + " → " + TabletButtonMap.TARGET_NAMES[which] +
++                                        "\nPress another pen button to map it, or tap Done.");
++                                d.dismiss();
++                            })
++                    .setNegativeButton(android.R.string.cancel, null)
++                    .create();
++            dialog.setOnDismissListener(d -> choosing = false);
++            dialog.show();
++        }
++
++        // Returns true if the event was a button change we consumed
++        private boolean handleMotion(MotionEvent event) {
++            int buttonState = event.getButtonState();
++            int pressed = buttonState & ~lastButtonState;
++            lastButtonState = buttonState;
++
++            for (int bit : TabletButtonMap.MAPPABLE_BUTTON_BITS) {
++                if ((pressed & bit) != 0) {
++                    chooseTarget(TabletButtonMap.buttonId(bit));
++                    return true;
++                }
++            }
++
++            int action = event.getActionMasked();
++            return action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE;
++        }
++
++        @Override
++        public boolean dispatchGenericMotionEvent(MotionEvent event) {
++            return handleMotion(event) || super.dispatchGenericMotionEvent(event);
++        }
++
++        @Override
++        public boolean dispatchTouchEvent(MotionEvent event) {
++            if (handleMotion(event)) {
++                return true;
++            }
++            return super.dispatchTouchEvent(event);
++        }
++
++        @Override
++        public boolean dispatchKeyEvent(KeyEvent event) {
++            InputDevice dev = event.getDevice();
++            boolean fromExternalDevice = dev != null && !dev.isVirtual() &&
++                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || dev.isExternal());
++            int keyCode = event.getKeyCode();
++            if (fromExternalDevice && keyCode != KeyEvent.KEYCODE_BACK &&
++                    keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN &&
++                    keyCode != KeyEvent.KEYCODE_POWER) {
++                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
++                    chooseTarget(TabletButtonMap.keyId(keyCode));
++                }
++                return true;
++            }
++            return super.dispatchKeyEvent(event);
++        }
++    }
++}
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fcf9fb77..0b3f480e 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -203,6 +203,10 @@
+     <string name="summary_checkbox_tablet_mode">Plug-and-play support for USB/Bluetooth drawing tablets (XP-Pen, Huion, Wacom, etc). Disables mouse capture while a tablet is connected.</string>
+     <string name="title_tablet_output">Graphics tablet output</string>
+     <string name="summary_tablet_output">Pen sends pressure and tilt (requires Sunshine). Mouse works with any host.</string>
++    <string name="title_seekbar_pen_pressure_sensitivity">Pen pressure sensitivity</string>
++    <string name="summary_seekbar_pen_pressure_sensitivity">Higher values give more pressure from a lighter touch. 100% is unchanged.</string>
++    <string name="suffix_seekbar_pen_pressure_sensitivity">%</string>
++    <string name="title_tablet_button_map">Stylus button mapping</string>
+     <string name="title_checkbox_input_diag">Show input debug overlay</string>
+     <string name="summary_checkbox_input_diag">Shows which input devices and events Moonlight receives. Useful for troubleshooting tablets.</string>
+     <string name="title_checkbox_mouse_nav_buttons">Enable back and forward mouse buttons</string>
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 8b86d136..30d22f04 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -157,6 +157,22 @@
+             android:entryValues="@array/tablet_output_values"
+             android:dependency="checkbox_tablet_mode"
+             android:defaultValue="pen" />
++        <com.limelight.preferences.SeekBarPreference
++            android:key="seekbar_pen_pressure_sensitivity"
++            android:dependency="checkbox_tablet_mode"
++            android:defaultValue="100"
++            seekbar:min="25"
++            android:max="400"
++            seekbar:step="5"
++            android:dialogMessage="@string/summary_seekbar_pen_pressure_sensitivity"
++            android:summary="@string/summary_seekbar_pen_pressure_sensitivity"
++            android:text="@string/suffix_seekbar_pen_pressure_sensitivity"
++            android:title="@string/title_seekbar_pen_pressure_sensitivity"/>
++        <com.limelight.preferences.TabletButtonMappingPreference
++            android:key="tablet_button_map"
++            android:dependency="checkbox_tablet_mode"
++            android:defaultValue=""
++            android:title="@string/title_tablet_button_map" />
+         <CheckBoxPreference
+             android:key="checkbox_input_diag"
+             android:title="@string/title_checkbox_input_diag"
+-- 
+2.43.0
+
