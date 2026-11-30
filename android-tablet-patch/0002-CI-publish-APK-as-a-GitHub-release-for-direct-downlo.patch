@@ -1,7 +1,7 @@
 From 6f3d4806a65f0666ae7b780c67f5de51946f8f51 Mon Sep 17 00:00:00 2001
 From: botiwiz <noreply@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 15:38:13 +0000
-Subject: [PATCH 2/2] CI: publish APK as a GitHub release for direct download
+Subject: [PATCH 2/3] CI: publish APK as a GitHub release for direct download
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01PCYbCskTnC8BaR7qmePdE2
