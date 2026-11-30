@@ -1,0 +1,234 @@
+From 923c2e0ec80fb408acdc88e2a64464e266403605 Mon Sep 17 00:00:00 2001
+From: botiwiz <noreply@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:56:01 +0000
+Subject: [PATCH 6/6] Tablet: mouse drags with mapped buttons, eraser-mode
+ mapping, raw input view
+
+- In pen output, while a pen button mapped to a mouse button is held,
+  the pen acts as a mouse so drags (e.g. middle-button pan) work
+- Allow mapping pens that report a barrel button as eraser mode
+- Mapping screen shows the raw last input (tool, buttons, keys) so
+  unreported buttons can be identified
+- Debug overlay now shows every button-state change and key event
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PCYbCskTnC8BaR7qmePdE2
+---
+ app/src/main/java/com/limelight/Game.java     | 56 ++++++++++++++++---
+ .../binding/input/TabletButtonMap.java        |  6 ++
+ .../TabletButtonMappingPreference.java        | 37 +++++++++++-
+ 3 files changed, 89 insertions(+), 10 deletions(-)
+
+diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
+index 992191e9..ceac790e 100644
+--- a/app/src/main/java/com/limelight/Game.java
++++ b/app/src/main/java/com/limelight/Game.java
+@@ -2396,7 +2396,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         }
+         InputDevice dev = event.getDevice();
+         String key = path + "|" + event.getDeviceId() + "|" + event.getSource() + "|" +
+-                event.getToolType(0) + "|" + event.getActionMasked();
++                event.getToolType(0) + "|" + event.getActionMasked() + "|" + event.getButtonState();
+         if (!inputDiagSeen.add(key)) {
+             return;
+         }
+@@ -2436,6 +2436,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     private boolean tabletContact;
+     private int tabletMouseMask; // MouseButtonPacket buttons currently held down by the tablet
+     private boolean tabletPenUnsupported;
++    private boolean tabletPenSuspended; // pen temporarily acting as mouse while a mapped button is held
+     private boolean tabletDiagReportedPen, tabletDiagReportedMouse;
+ 
+     private boolean shouldHandleAsTablet(MotionEvent event) {
+@@ -2481,17 +2482,44 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         }
+         mappedMouseMask |= tabletKeyMouseMask;
+ 
++        // "Eraser mode" mapping: some pens switch to the eraser tool while a barrel button is held
++        String eraserTarget = map.get(TabletButtonMap.ERASER_ID);
++        boolean eraserMapped = eraserTarget != null;
++        if (eraserMapped && event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) {
++            mappedMouseMask |= TabletButtonMap.targetToMouseMask(eraserTarget);
++        }
++
+         if (!prefConfig.tabletOutputMouse && !tabletPenUnsupported) {
+-            if (sendTabletPenEvent(event, buttons & ~mappedBits)) {
++            if (mappedMouseMask != 0) {
++                // A pen button mapped to a mouse button is held. Act as a mouse until it's
++                // released so mouse drags (e.g. middle-button pan/orbit) work on the host.
++                if (!tabletPenSuspended) {
++                    tabletPenSuspended = true;
++                    inputDiag("TABLET -> mapped button held, pen acts as mouse");
++                    float[] coords = getPenNormalizedXY(null, event, 0);
++                    if (coords != null) {
++                        // Take the pen out of range on the host so it doesn't fight the mouse
++                        conn.sendPenEvent(tabletContact ? MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL : MoonBridge.LI_TOUCH_EVENT_HOVER_LEAVE,
++                                MoonBridge.LI_TOOL_TYPE_PEN, (byte)0, coords[0], coords[1], 0, 0, 0,
++                                MoonBridge.LI_ROT_UNKNOWN, MoonBridge.LI_TILT_UNKNOWN);
++                    }
++                }
++                sendTabletMousePosition(event);
++                updateTabletMouseButtons(mappedMouseMask);
++                return true;
++            }
++            else if (tabletPenSuspended) {
++                // Mapped button released: release the mouse button, then resume pen input
++                tabletPenSuspended = false;
++                sendTabletMousePosition(event);
++                updateTabletMouseButtons(0);
++            }
++
++            if (sendTabletPenEvent(event, buttons & ~mappedBits, eraserMapped)) {
+                 if (!tabletDiagReportedPen) {
+                     tabletDiagReportedPen = true;
+                     inputDiag("TABLET -> sending pen events");
+                 }
+-                if (mappedMouseMask != tabletMouseMask) {
+-                    // Make sure mapped clicks land where the pen is
+-                    sendTabletMousePosition(event);
+-                    updateTabletMouseButtons(mappedMouseMask);
+-                }
+                 return true;
+             }
+             tabletPenUnsupported = true;
+@@ -2559,6 +2587,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     @Override
+     public boolean dispatchKeyEvent(KeyEvent event) {
++        if (prefConfig != null && prefConfig.inputDiagOverlay && event.getRepeatCount() == 0) {
++            InputDevice kdev = event.getDevice();
++            String kkey = "KEY|" + event.getDeviceId() + "|" + event.getKeyCode() + "|" + event.getAction();
++            if (inputDiagSeen.add(kkey)) {
++                inputDiag("KEY " + (kdev != null ? kdev.getName() : "?") + " " +
++                        KeyEvent.keyCodeToString(event.getKeyCode()) +
++                        (event.getAction() == KeyEvent.ACTION_DOWN ? " down" : " up") +
++                        " src=" + sourceToString(event.getSource()));
++            }
++        }
+         if (prefConfig != null && prefConfig.tabletMode && grabbedInput && conn != null &&
+                 event.getDevice() != null && !event.getDevice().isVirtual()) {
+             String target = prefConfig.tabletButtonMap.get(TabletButtonMap.keyId(event.getKeyCode()));
+@@ -2585,7 +2623,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     }
+ 
+     // Returns false if the host doesn't support pen events
+-    private boolean sendTabletPenEvent(MotionEvent event, int buttonState) {
++    private boolean sendTabletPenEvent(MotionEvent event, int buttonState, boolean eraserAsPen) {
+         if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+             return conn.sendPenEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, MoonBridge.LI_TOOL_TYPE_UNKNOWN, (byte)0,
+                     0, 0, 0, 0, 0,
+@@ -2602,7 +2640,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         // report TOOL_TYPE_MOUSE or TOOL_TYPE_UNKNOWN.
+         int pointerIndex = (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN || event.getActionMasked() == MotionEvent.ACTION_POINTER_UP) ?
+                 event.getActionIndex() : 0;
+-        byte toolType = event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER ?
++        byte toolType = (!eraserAsPen && event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER) ?
+                 MoonBridge.LI_TOOL_TYPE_ERASER : MoonBridge.LI_TOOL_TYPE_PEN;
+         return sendPenEventForPointer(null, event, eventType, toolType, pointerIndex, buttonState);
+     }
+diff --git a/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java b/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java
+index 8caff0aa..5855ff27 100644
+--- a/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java
++++ b/app/src/main/java/com/limelight/binding/input/TabletButtonMap.java
+@@ -26,6 +26,9 @@ public class TabletButtonMap {
+             MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD
+     };
+ 
++    // Some pens report a barrel button as switching to the eraser tool while it's held
++    public static final String ERASER_ID = "t" + MotionEvent.TOOL_TYPE_ERASER;
++
+     private final LinkedHashMap<String, String> map = new LinkedHashMap<>();
+ 
+     public static TabletButtonMap fromString(String s) {
+@@ -124,6 +127,9 @@ public class TabletButtonMap {
+     }
+ 
+     public static String describeButton(String id) {
++        if (id.equals(ERASER_ID)) {
++            return "Eraser mode (button that switches the pen to eraser)";
++        }
+         if (id.startsWith("k")) {
+             try {
+                 return "Key " + KeyEvent.keyCodeToString(Integer.parseInt(id.substring(1)))
+diff --git a/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java b/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java
+index c7a4c401..b617c35c 100644
+--- a/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java
++++ b/app/src/main/java/com/limelight/preferences/TabletButtonMappingPreference.java
+@@ -59,6 +59,8 @@ public class TabletButtonMappingPreference extends Preference {
+ 
+     private class CaptureDialog extends Dialog {
+         private int lastButtonState;
++        private int lastToolType = -1;
++        private TextView rawView;
+         private boolean choosing;
+         private TextView statusView;
+         private TextView mappingsView;
+@@ -82,7 +84,9 @@ public class TabletButtonMappingPreference extends Preference {
+             instructions.setText("Hover the pen over this screen (don't touch the tablet) and press the pen " +
+                     "button you want to change. Then choose which mouse button it should act as.\n\n" +
+                     "In Pen output mode, buttons left on Default stay pen buttons (Windows treats the " +
+-                    "barrel button as right click). In Absolute mouse mode, defaults are right/middle click.");
++                    "barrel button as right click). In Absolute mouse mode, defaults are right/middle click.\n\n" +
++                    "If a button does nothing here (\"Last input\" doesn't change when you press it), " +
++                    "Android isn't reporting it to apps.");
+             instructions.setPadding(0, pad / 2, 0, pad / 2);
+             root.addView(instructions);
+ 
+@@ -92,6 +96,11 @@ public class TabletButtonMappingPreference extends Preference {
+             statusView.setPadding(0, pad / 2, 0, pad / 2);
+             root.addView(statusView);
+ 
++            rawView = new TextView(context);
++            rawView.setText("Last input: none");
++            rawView.setAlpha(0.7f);
++            root.addView(rawView);
++
+             TextView mappingsTitle = new TextView(context);
+             mappingsTitle.setText("Current mappings:");
+             mappingsTitle.setPadding(0, pad / 2, 0, 0);
+@@ -168,6 +177,19 @@ public class TabletButtonMappingPreference extends Preference {
+             int pressed = buttonState & ~lastButtonState;
+             lastButtonState = buttonState;
+ 
++            int toolType = event.getPointerCount() > 0 ? event.getToolType(0) : MotionEvent.TOOL_TYPE_UNKNOWN;
++            InputDevice dev = event.getDevice();
++            rawView.setText("Last input: " + (dev != null ? dev.getName() : "?") +
++                    "\n  action=" + MotionEvent.actionToString(event.getActionMasked()) +
++                    " tool=" + toolTypeName(toolType) + " buttons=0x" + Integer.toHexString(buttonState));
++
++            boolean becameEraser = toolType == MotionEvent.TOOL_TYPE_ERASER && lastToolType != MotionEvent.TOOL_TYPE_ERASER;
++            lastToolType = toolType;
++            if (becameEraser) {
++                chooseTarget(TabletButtonMap.ERASER_ID);
++                return true;
++            }
++
+             for (int bit : TabletButtonMap.MAPPABLE_BUTTON_BITS) {
+                 if ((pressed & bit) != 0) {
+                     chooseTarget(TabletButtonMap.buttonId(bit));
+@@ -192,9 +214,22 @@ public class TabletButtonMappingPreference extends Preference {
+             return super.dispatchTouchEvent(event);
+         }
+ 
++        private String toolTypeName(int toolType) {
++            switch (toolType) {
++                case MotionEvent.TOOL_TYPE_FINGER: return "finger";
++                case MotionEvent.TOOL_TYPE_STYLUS: return "pen";
++                case MotionEvent.TOOL_TYPE_MOUSE: return "mouse";
++                case MotionEvent.TOOL_TYPE_ERASER: return "eraser";
++                default: return "unknown";
++            }
++        }
++
+         @Override
+         public boolean dispatchKeyEvent(KeyEvent event) {
+             InputDevice dev = event.getDevice();
++            rawView.setText("Last input: " + (dev != null ? dev.getName() : "?") + "\n  key=" +
++                    KeyEvent.keyCodeToString(event.getKeyCode()) +
++                    (event.getAction() == KeyEvent.ACTION_DOWN ? " down" : " up"));
+             boolean fromExternalDevice = dev != null && !dev.isVirtual() &&
+                     (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || dev.isExternal());
+             int keyCode = event.getKeyCode();
+-- 
+2.43.0
+

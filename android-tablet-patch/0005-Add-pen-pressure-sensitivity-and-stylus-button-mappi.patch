@@ -1,7 +1,7 @@
 From 3e476b71b154ca2102a578d536b4cfd8bbc6df94 Mon Sep 17 00:00:00 2001
 From: botiwiz <noreply@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 17:45:14 +0000
-Subject: [PATCH 5/5] Add pen pressure sensitivity and stylus button mapping
+Subject: [PATCH 5/6] Add pen pressure sensitivity and stylus button mapping
  settings
 
 - Pen pressure sensitivity (25-400%) applied as a pressure curve
